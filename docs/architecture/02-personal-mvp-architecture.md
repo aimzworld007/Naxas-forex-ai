@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed — awaiting owner approval. No application code until approved. |
+| **Status** | **Superseded** by [03-minimal-app.md](03-minimal-app.md). |
 | **Date** | 2026-12-07 |
 | **Supersedes** | Sections 1, 4–5 and 8–15 of [01-technical-assessment.md](01-technical-assessment.md). That document's repository audit (§2–3), MT5 findings (§6) and read-only security analysis (§10.1) remain valid and are summarised here. |
 | **Scope** | One personal user. Analysis and signals only. **No trade execution, ever.** |
