@@ -37,41 +37,29 @@ What did **not** change, because it is what makes the system trustworthy:
 
 ## 2. Architecture
 
-Two containers on the existing Hostinger VPS, deployed with Coolify:
+**One container** on the existing Hostinger VPS, deployed with Coolify. It holds the app and its database (a SQLite file on a mounted volume):
 
 ```mermaid
 flowchart LR
   EX[(Exness MT5 server)] <-->|quotes only<br/>investor login| T
 
-  subgraph C1["Container 1: mt5 (Wine)"]
-    T[MT5 terminal] <--> COL[collector.py<br/>allowlisted read calls]
+  subgraph C["Container: naxas-forex-ai"]
+    T[MT5 terminal<br/>under Wine] <--> COL[price reader<br/>allowlisted read calls]
+    COL -->|in-process queue| API[FastAPI app<br/>market data · analysis · signals · AI]
+    API --- DB[(SQLite file<br/>on a volume)]
+    API -->|serves| UI[Static Next.js dashboard]
   end
 
-  subgraph C2["Container 2: app"]
-    API[FastAPI<br/>one process, one worker]
-    subgraph Modules
-      ING[market_data]
-      ANA[analysis<br/>technical · smc · fundamental]
-      SIG[signals<br/>setups · risk checks · tracker]
-      AI[ai_gateway]
-      CAL[calendar]
-    end
-    UI[Static Next.js dashboard]
-    DB[(SQLite file<br/>on a volume)]
-  end
-
-  COL -->|HTTPS POST /ingest<br/>ticks + closed bars, token| API
-  API --- Modules
-  Modules --- DB
-  AI -->|only for candidate setups| LLM[(AI provider)]
-  CAL -->|free calendar feed| NET[(Internet)]
-  API -->|serves| UI
+  API -->|only for candidate setups| LLM[(AI provider)]
+  API -->|free calendar feed| NET[(Internet)]
   UI <-->|REST + SSE| API
 ```
 
-Why two containers and not one: the official `MetaTrader5` Python library runs only on Windows, next to a running MT5 terminal. That part has to run under Wine (or on real Windows). Everything else is ordinary Linux Python. The collector is a single small script; it holds no logic beyond reading data and sending it.
+The one unavoidable extra inside the container is the **MT5 terminal**. Exness prices are only available through it, and the official `MetaTrader5` Python library only runs on Windows next to a running terminal. So the container image includes Wine (a Windows compatibility layer) with the terminal and a Windows Python that runs the price reader. The FastAPI app runs as normal Linux Python in the same container. A small process supervisor (`supervisord`) starts both and restarts either if it stops.
 
-**The collector only pushes outward.** It calls the app's `/ingest` endpoint with a shared token. Nothing can connect *into* the MT5 container. Because it talks to the app over HTTPS, the same collector can run under Wine on the Hostinger VPS or on a Windows machine elsewhere; moving it is a matter of changing one URL.
+The price reader hands ticks and closed bars to the app over `localhost` only; no port other than the dashboard's HTTPS port is exposed by Coolify.
+
+If Wine ever proves unreliable, the same price reader can run on a Windows PC or Windows VPS instead and send data to the app over HTTPS with a token. The app doesn't change; only where the reader runs does.
 
 ### 2.1 Backend modules (one Python package)
 
@@ -81,7 +69,7 @@ backend/
     main.py              FastAPI app, startup tasks, static dashboard
     config.py            settings from environment
     db.py                SQLAlchemy + SQLite (WAL), Alembic migrations
-    market_data/         /ingest, bar storage, data checks, live price cache
+    market_data/         ingest from the reader, bar storage, data checks, live price cache
     analysis/
       technical.py       EMA, RSI, MACD, ATR, Bollinger, swings, S/R, Fibonacci, candle patterns
       smc.py             BOS, CHoCH/MSS, order blocks, FVGs, liquidity sweeps, premium/discount
@@ -97,8 +85,8 @@ backend/
       review.py          one review call, schema check, number-grounding check
     api/                 REST routes + SSE stream (all read-only except settings)
   tests/
-collector/
-  collector.py           runs under Wine Python; MT5 → POST /ingest
+price_reader/
+  reader.py              runs under Wine Python in the same container; MT5 → app (localhost)
 dashboard/               Next.js (static export)
 ```
 
@@ -106,8 +94,8 @@ Rules that keep it a monolith and not a tangle: modules talk through plain funct
 
 ### 2.2 Runtime flow
 
-1. The collector polls `symbol_info_tick` for 8 symbols about every 500 ms and sends a batch once per second. The app keeps the latest bid/ask/spread in memory and streams it to the dashboard.
-2. Each minute, the collector fetches the **broker's own closed bars** for M1, M5, M15, H1, H4 and D1 and sends any new ones. Broker bars are the source of truth, so our candles match the Exness chart. Each M1 bar also stores minimum, average and maximum spread for that minute.
+1. The price reader polls `symbol_info_tick` for 8 symbols about every 500 ms and sends a batch once per second. The app keeps the latest bid/ask/spread in memory and streams it to the dashboard.
+2. Each minute, the price reader fetches the **broker's own closed bars** for M1, M5, M15, H1, H4 and D1 and sends any new ones. Broker bars are the source of truth, so our candles match the Exness chart. Each M1 bar also stores minimum, average and maximum spread for that minute.
 3. When an M15, H1 or H4 bar closes, the app rebuilds the snapshot for that instrument and runs the setup rules. Most of the time there is no candidate, and the result is WAIT with no AI call.
 4. A candidate goes through the deterministic risk checks. If it passes, the AI review runs once (if enabled). PROCEED → an **active signal**; WAIT → recorded with the reason.
 5. The tracker checks every incoming tick against active signals' entry zone, SL and TPs, and records MFE/MAE. If the app was down, it catches up from M1 bars, and resolves a bar that touched both SL and TP as SL (pessimistic) with a flag.
@@ -120,9 +108,9 @@ Single process, single uvicorn worker: background tasks run with `asyncio` insid
 
 | Option | Cost | Reliability | Effect on other NAXAS services | Maintenance |
 |---|---|---|---|---|
-| **A. Wine container on the Hostinger VPS** | US$0 | Good once working; Wine and MT5 terminal updates can occasionally break it | Uses ~0.7–1.2 GB RAM and short CPU bursts; capped with Docker limits | Container rebuild if an MT5 update breaks it |
-| **B. Small Windows VPS** running MT5 + collector only | ~US$10–20/month | Best: MT5 runs natively | None | Windows updates; one more server |
-| **C. Your own Windows PC** running MT5 + collector | US$0 | Data only while the PC is on; misses moves overnight and while away | None | None extra |
+| **A. MT5 under Wine inside the app container** | US$0 | Good once working; Wine and MT5 terminal updates can occasionally break it | Uses ~0.7–1.2 GB RAM and short CPU bursts; capped with Docker limits | Container rebuild if an MT5 update breaks it |
+| **B. Small Windows VPS** running MT5 + price reader only | ~US$10–20/month | Best: MT5 runs natively | None | Windows updates; one more server |
+| **C. Your own Windows PC** running MT5 + price reader | US$0 | Data only while the PC is on; misses moves overnight and while away | None | None extra |
 
 **Measured headroom on the existing VPS** (Hostinger API, KVM 2, Ubuntu 24.04 + Coolify, trailing 7 days to 2026-12-07, hourly points):
 
@@ -134,16 +122,16 @@ Single process, single uvicorn worker: background tasks run with `asyncio` insid
 
 Adding this project's ~1.2–1.8 GB puts expected memory at about 5–6 GB at peak, leaving ~2 GB spare, and CPU has ample room. **The VPS can carry it.** One caution: the server's reverse DNS is `mailserver.naxasit.com`, so it appears to also run NAXAS email. That is why the MT5 container gets hard memory and CPU limits: if Wine misbehaves, it is killed and restarted instead of starving the other services.
 
-**Recommendation: start with A, with clear exit criteria.** A separate Windows VPS is **not necessary up front**, but it may become necessary, and the design makes switching cheap (one URL change; the collector code is the same).
+**Recommendation: start with A, with clear exit criteria.** A separate Windows VPS is **not necessary up front**, but it may become necessary, and the design makes switching cheap (the price reader moves; the app does not change).
 
 Switch to B if any of these happen during the Phase 1 test or later:
 - the Wine terminal cannot run 72 hours unattended without manual fixes;
 - the container needs more than ~1.5 GB RAM, or its CPU use slows other NAXAS services;
 - an MT5 update breaks the container more than about once a month.
 
-Option C is useful for development and as an emergency fallback, not as the main source, because signals need data 24 hours a day, 5 days a week.
+Options B and C keep the server down to the app and database only, with the price reader moved off it. Option C is useful for development and as an emergency fallback, not as the main source, because signals need data 24 hours a day, 5 days a week.
 
-Resource limits on the shared VPS (Docker/Coolify): `mt5` container 1.5 GB RAM, 1 CPU; `app` container 768 MB RAM, 1 CPU. Expected total use: roughly 1.2–1.8 GB RAM.
+Resource limits on the shared VPS (Coolify): the container gets at most 2 GB RAM and 1.5 CPU. Expected use: roughly 1.2–1.8 GB RAM.
 
 ---
 
@@ -165,7 +153,7 @@ Settings: WAL mode, `synchronous=NORMAL`, one writer (the app process). Size: M1
 
 Adding an instrument = adding a row to `instruments`.
 
-History: on first start the collector backfills whatever bar history the Exness terminal provides (often months to a few years of M1, depending on symbol and terminal settings). That is enough for live analysis and for later rule checks. Dukascopy is not used in the MVP.
+History: on first start the price reader backfills whatever bar history the Exness terminal provides (often months to a few years of M1, depending on symbol and terminal settings). That is enough for live analysis and for later rule checks. Dukascopy is not used in the MVP.
 
 Data checks on ingest: duplicates, OHLC consistency, zero/negative spreads, gaps outside market closures, stale feed (no ticks for N seconds during market hours). Problems are shown on the Settings page and logged; bad rows are skipped and counted, not silently accepted.
 
@@ -259,11 +247,11 @@ Login: one password (hash stored in an environment variable), session cookie, HT
 
 1. **Investor password** for the Exness login. The trading (master) password is never stored anywhere.
 2. **AutoTrading disabled** in the MT5 terminal; no Expert Advisors installed.
-3. **Collector allowlist:** the collector imports `MetaTrader5` through a wrapper that exposes only `initialize`, `login`, `shutdown`, `terminal_info`, `symbol_info`, `symbol_select`, `symbol_info_tick`, `copy_rates_from_pos`, `copy_rates_range` and `last_error`. Any other attribute raises an error.
+3. **Price-reader allowlist:** the price reader imports `MetaTrader5` through a wrapper that exposes only `initialize`, `login`, `shutdown`, `terminal_info`, `symbol_info`, `symbol_select`, `symbol_info_tick`, `copy_rates_from_pos`, `copy_rates_range` and `last_error`. Any other attribute raises an error.
 4. **CI scan:** a GitHub Actions job fails if `order_send`, `order_check`, `positions_get`, `orders_get`, `TRADE_ACTION`, `ORDER_TYPE_` or similar appear anywhere outside the test that checks for them.
 5. **No trade endpoints** in the API, checked by a test over the OpenAPI schema.
 6. **AI has no tools.**
-7. **No inbound access to the MT5 container.** The `/ingest` endpoint requires a token and accepts only data.
+7. **No inbound access to MT5.** The price reader talks to the app only over localhost; Coolify exposes only the dashboard port.
 
 Secrets (Exness investor password, AI keys, ingest token, login hash) live in Coolify environment variables, never in Git.
 
@@ -273,7 +261,7 @@ Secrets (Exness investor password, AI keys, ingest token, login hash) live in Co
 
 | | Estimate |
 |---|---|
-| Extra RAM on the shared VPS | ~1.2–1.8 GB (mt5 container 0.7–1.2 GB; app 0.3–0.5 GB); the VPS currently uses 3.5 GB of 8 GB on average (§3) |
+| Extra RAM on the shared VPS | ~1.2–1.8 GB (MT5 terminal under Wine 0.7–1.2 GB; app 0.3–0.5 GB); the VPS currently uses 3.5 GB of 8 GB on average (§3) |
 | CPU | Low on average; short bursts on bar closes and in the MT5 terminal |
 | Disk | < 1 GB in year one (SQLite + backups) |
 | Hostinger VPS | Existing — no extra cost |
@@ -293,7 +281,7 @@ AI prices are estimates from current list prices and must be checked when you ch
 | Phase | Work | Done when (tested, not assumed) |
 |---|---|---|
 | **0. Skeleton** | GitHub repo layout, FastAPI app, SQLite + Alembic, static Next.js shell, Dockerfiles, Coolify config, GitHub Actions (tests + **execution-code scan**) | CI green; the scan fails on a planted `order_send` |
-| **1. MT5 collector on Wine** | Wine + Exness MT5 container, investor login, allowlisted collector, `/ingest`, live prices in the app, bar backfill | 72 h unattended on 8 symbols; reconnects after a forced disconnect; RAM/CPU within limits; **go/no-go on Windows VPS** |
+| **1. MT5 inside the container** | Wine + Exness MT5 terminal in the app image, investor login, allowlisted price reader, live prices in the app, bar backfill | 72 h unattended on 8 symbols; reconnects after a forced disconnect; RAM/CPU within limits; **go/no-go on Windows VPS** |
 | **2. Market data** | Bar storage per timeframe, data checks, feed status | Stored bars match the MT5 chart on sampled periods for 5 trading days |
 | **3. Analysis** | Technical, SMC, calendar + blackout; snapshot | Unit tests on each indicator and SMC concept |
 | **4. Signals** | Setups, levels, risk checks, tracker, outcomes, performance | Replaying stored bars produces the same signals and outcomes every time |
@@ -320,7 +308,7 @@ Rough effort for one developer with AI assistance: v0.1 in about 4–6 weeks, v0
 
 ## 11. Decisions needed before coding
 
-1. **Approve this simplified architecture** (modular monolith, SQLite, two containers, one AI review that can only veto).
+1. **Approve this simplified architecture** (one container: app + SQLite + MT5 terminal; one AI review that can only veto).
 2. **Approve MT5 plan A** (Wine on the shared Hostinger VPS) with the switch-to-Windows-VPS criteria in §3.
 3. **Exness account type** for prices (Standard / Pro / Raw / Zero). Its investor password goes into Coolify's environment variables in Phase 1, never into chat or Git.
 4. **Starting AI model and daily budget** (suggested: a Sonnet-class primary, another vendor as fallback, US$1/day cap).
