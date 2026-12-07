@@ -1,11 +1,12 @@
 # NAXAS Forex AI
 
-AI-assisted Forex analysis and signal platform for XAUUSD and the major USD pairs, using Exness MT5 as the price source.
+Personal Forex analysis and decision-support tool for XAUUSD and the seven major USD pairs, using Exness MT5 as the price source.
 
-**Read-only by design.** This platform analyses markets and publishes signals. It never places, modifies or closes trades; all execution is manual.
+**Read-only by design.** It analyses markets and shows BUY / SELL / WAIT signals with entry, stop loss and take profits. It never places, modifies or closes trades; all trading is manual.
 
 ## Status
 
 Architecture phase. No application code yet.
 
-- [Technical assessment and architecture decision](docs/architecture/01-technical-assessment.md) — repository audit, architecture, AI strategy, MT5 strategy, data, security, costs, risks and roadmap. Awaiting approval.
+- [Simplified architecture for personal use](docs/architecture/02-personal-mvp-architecture.md) — current proposal, awaiting approval.
+- [Original technical assessment](docs/architecture/01-technical-assessment.md) — repository audit and background research (architecture sections superseded).

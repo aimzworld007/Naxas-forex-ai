@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed — awaiting owner approval. No application code is written until approved. |
+| **Status** | **Superseded in part** by [02-personal-mvp-architecture.md](02-personal-mvp-architecture.md) after the scope changed to single-user personal use. The repository audit (§2–3), MT5 findings (§6) and read-only security analysis (§10.1) remain valid. |
 | **Date** | 2026-12-07 |
 | **Scope** | Research, repository audit, architecture, roadmap |
 | **Hard constraint** | The platform **never** places, modifies or closes trades. Analysis and signals only. |
